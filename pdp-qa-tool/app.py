@@ -4608,6 +4608,8 @@ def _parse_salsify_page(html_text):
             continue
         property_values.setdefault(normalized_name, [])
         for raw_value in raw_values:
+            if normalize_prop_name(raw_value) == normalized_name:
+                continue
             if raw_value not in property_values[normalized_name]:
                 property_values[normalized_name].append(raw_value)
 
@@ -11801,12 +11803,23 @@ def extract_albertsons_images_from_html(html_text, target_rpc=""):
                     values.append(raw)
     values.extend(re.findall(r"https?://images\.albertsons-media\.com/is/image/ABS/[^\s\"'<>\)]+", working, flags=re.IGNORECASE))
     target_rpc = re.sub(r"[^0-9]", "", str(target_rpc or ""))
+    # Product galleries sometimes name assets by GTIN rather than RPC.
+    # Only accept additional IDs explicitly tied to this product in its page.
+    product_ids = {target_rpc} if target_rpc else set()
+    for key in ("gtin", "gtin12", "gtin13", "gtin14", "sku", "productID", "mpn"):
+        candidate = re.sub(r"[^0-9]", "", str(product.get(key, "") or ""))
+        if len(candidate) >= 8:
+            product_ids.add(candidate)
+    for tag in soup.select('meta[property="product:retailer_item_id"], meta[property="product:gtin"], meta[itemprop="gtin12"], meta[itemprop="gtin13"], meta[itemprop="gtin14"]'):
+        candidate = re.sub(r"[^0-9]", "", str(tag.get("content", "")))
+        if len(candidate) >= 8:
+            product_ids.add(candidate)
     out, seen = [], set()
     for value in values:
         url = _normalize_albertsons_image_url(value)
         if not url:
             continue
-        if target_rpc and not re.search(r"/ABS/" + re.escape(target_rpc) + r"(?:-|[.?]|$)", url, flags=re.IGNORECASE):
+        if product_ids and not any(re.search(r"/ABS/" + re.escape(pid) + r"(?:-|[.?]|$)", url, flags=re.IGNORECASE) for pid in product_ids):
             continue
         key = url.split("?", 1)[0]
         if key not in seen:
@@ -12646,8 +12659,8 @@ def finalize_salsify_copy_for_retailer(retailer_name, s_text):
     out = _original_finalize_salsify_copy_for_retailer(retailer_name, s_text)
     if str(retailer_name or "").strip().lower() == "albertsons":
         general = (s_text or {}).get("retailer_overrides", {}).get("albertsons", {})
-        out["title"] = first_non_placeholder_copy_value(general.get("title", ""), out.get("title", ""))
-        out["description"] = first_non_placeholder_copy_value(general.get("description", ""), out.get("description", ""))
+        out["title"] = first_non_placeholder_copy_value(general.get("title", ""))
+        out["description"] = first_non_placeholder_copy_value(general.get("description", ""))
         bullets = normalize_salsify_feature_values(general.get("features", []), max_features=10)
         if bullets:
             out["features"] = bullets
