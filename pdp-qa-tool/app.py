@@ -4975,6 +4975,23 @@ def _parse_salsify_page(html_text):
         },
     }
 
+    # Albertsons comparisons use the Salsify General copy, not a generic
+    # PRODUCT_TITLE / DESCRIPTION placeholder or retailer-specific copy.
+    general_title = next((v for v in collect_property_values(
+        "General Product Title", "General Title")
+        if not is_placeholder_salsify_copy_value(v)), "")
+    general_description = next((v for v in collect_property_values(
+        "General Description", "General Product Description")
+        if not is_placeholder_salsify_copy_value(v)), "")
+    general_bullets = normalize_salsify_feature_values(
+        [v for v in general_feature_values
+         if not is_placeholder_salsify_copy_value(v)], max_features=10)
+    retailer_overrides["albertsons"] = {
+        "title": general_title,
+        "description": general_description,
+        "features": general_bullets,
+    }
+
     text_bundle = {
         "title": title,
         "description": description,
@@ -11774,8 +11791,14 @@ def extract_albertsons_images_from_html(html_text, target_rpc=""):
     og = soup.find("meta", attrs={"property": "og:image"})
     if og:
         values.append(og.get("content", ""))
-    for node in soup.select('img[src*="images.albertsons-media.com/is/image/ABS/"]'):
-        values.append(node.get("src", ""))
+    for node in soup.select("img, source"):
+        for attr in ("src", "data-src", "data-original", "data-image-src", "srcset", "data-srcset"):
+            raw = node.get(attr, "") or ""
+            if "images.albertsons-media.com/is/image/ABS/" in raw:
+                if attr.endswith("srcset"):
+                    values.extend(part.strip().split(" ")[0] for part in raw.split(","))
+                else:
+                    values.append(raw)
     values.extend(re.findall(r"https?://images\.albertsons-media\.com/is/image/ABS/[^\s\"'<>\)]+", working, flags=re.IGNORECASE))
     target_rpc = re.sub(r"[^0-9]", "", str(target_rpc or ""))
     out, seen = [], set()
@@ -11783,7 +11806,7 @@ def extract_albertsons_images_from_html(html_text, target_rpc=""):
         url = _normalize_albertsons_image_url(value)
         if not url:
             continue
-        if target_rpc and f"/ABS/{target_rpc}-" not in url and f"/ABS/{target_rpc}?" not in url:
+        if target_rpc and not re.search(r"/ABS/" + re.escape(target_rpc) + r"(?:-|[.?]|$)", url, flags=re.IGNORECASE):
             continue
         key = url.split("?", 1)[0]
         if key not in seen:
@@ -12621,6 +12644,19 @@ _original_finalize_salsify_copy_for_retailer = finalize_salsify_copy_for_retaile
 
 def finalize_salsify_copy_for_retailer(retailer_name, s_text):
     out = _original_finalize_salsify_copy_for_retailer(retailer_name, s_text)
+    if str(retailer_name or "").strip().lower() == "albertsons":
+        general = (s_text or {}).get("retailer_overrides", {}).get("albertsons", {})
+        out["title"] = first_non_placeholder_copy_value(general.get("title", ""), out.get("title", ""))
+        out["description"] = first_non_placeholder_copy_value(general.get("description", ""), out.get("description", ""))
+        bullets = normalize_salsify_feature_values(general.get("features", []), max_features=10)
+        if bullets:
+            out["features"] = bullets
+        for i in range(1, 11):
+            out[f"feature{i}"] = out.get("features", [])[i-1] if i <= len(out.get("features", [])) else ""
+        # A property label is not actual Salsify copy.
+        for field in ("title", "description"):
+            if is_placeholder_salsify_copy_value(out.get(field, "")):
+                out[field] = ""
     return apply_retailer_salsify_copy_limits(retailer_name, out)
 
 def finalize_retailer_copy(retailer_name, r_text):
