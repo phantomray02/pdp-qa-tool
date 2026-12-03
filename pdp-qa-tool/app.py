@@ -988,6 +988,7 @@ def build_locked_salsify_slots(s_images, lock_top_three=True, max_slots=MAX_IMAG
 # Centralized retailer-specific Salsify limits so copy/image rules are easy to update in one place.
 RETAILER_SALSIFY_REQUIREMENTS = {
     "default": {"max_features": 5, "max_images": 6},
+    "albertsons": {"max_features": 5, "max_images": MAX_IMAGE_SLOTS_TO_COMPARE},
     "cvs": {"max_features": 5, "max_images": 8},
     "walgreens": {"max_features": 5, "max_images": 6},
     "kroger": {"max_features": 7, "max_images": 6},
@@ -4501,7 +4502,75 @@ def pick_kroger_images_with_atf_and_lifestyle(asset_lookup):
 
     return ordered_images
 
-def _parse_salsify_page(html_text):
+def extract_albertsons_salsify_gallery(soup, asset_lookup, deck_url=""):
+    """Read labeled Salsify deck assets, independently of the retailer capture."""
+    from urllib.parse import urljoin, urlsplit
+
+    def label_key(value):
+        name = normalize_salsify_asset_name(value)
+        main = {"online optimized image albertsons": 0, "online optimized image": 1,
+                "online optimized image grocery": 2}
+        if name in main:
+            return (0, main[name], 0)
+        match = re.fullmatch(r"atf (i o|io|[0-9]+)(?: (generic|albertsons))?", name)
+        if match:
+            number = int(match[1]) if match[1].isdigit() else 1
+            return (1, number, 0 if match[2] == "albertsons" else 1)
+        return None
+
+    assets = {}
+
+    def add(label, value, priority):
+        rank = label_key(label)
+        if rank is None:
+            return
+        value = html.unescape(str(value or "").strip())
+        if not value or value.startswith(("#", "data:", "blob:")):
+            return
+        url = urljoin(deck_url, value)
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.netloc or is_video_like_url(url):
+            return
+        if rank not in assets or priority > assets[rank][0]:
+            assets[rank] = (priority, {"name": str(label), "url": url})
+
+    for label, url in asset_lookup.items():
+        add(label, url, 0)
+
+    for img in soup.find_all("img"):
+        direct = [img.get(a) for a in ("alt", "title", "data-property", "aria-label")]
+        label = next((v for v in direct if label_key(v) is not None), None)
+        # Deck cards can put the asset label beneath the image, rather than in alt.
+        if label is None:
+            for parent in list(img.parents)[:4]:
+                if parent.name in {"html", "body", "main"} or len(parent.find_all("img", limit=2)) != 1:
+                    break
+                caption = parent.get_text(" ", strip=True)
+                if label_key(caption) is not None:
+                    label = caption
+                    break
+        if label is None:
+            continue
+        for attr in ("data-src", "data-original", "data-lazy-src", "src"):
+            value = img.get(attr, "")
+            if value and not value.startswith(("data:", "blob:", "#")):
+                add(label, value, 2)
+                break
+
+    chosen = []
+    slots, seen = set(), set()
+    for rank in sorted(assets):
+        slot = (0, 0) if rank[0] == 0 else rank[:2]
+        img = assets[rank][1]
+        key = img["url"].split("?", 1)[0]
+        if slot not in slots and key not in seen:
+            chosen.append(img)
+            slots.add(slot)
+            seen.add(key)
+    return chosen[:MAX_IMAGE_SLOTS_TO_COMPARE]
+
+
+def _parse_salsify_page(html_text, albertsons_deck_url=""):
     empty = {
         "text": {
             "title": "",
@@ -5053,15 +5122,15 @@ def _parse_salsify_page(html_text):
 
     images = pick_kroger_images_with_atf_and_lifestyle(asset_lookup)
 
-    return {
-        "text": text_bundle,
-        "images": images[:MAX_IMAGE_SLOTS_TO_COMPARE],
-    }
+    bundle = {"text": text_bundle, "images": images[:MAX_IMAGE_SLOTS_TO_COMPARE]}
+    if albertsons_deck_url:
+        bundle["albertsons_deck_images"] = extract_albertsons_salsify_gallery(soup, asset_lookup, albertsons_deck_url)
+    return bundle
 
 @st.cache_data(show_spinner=False, max_entries=1200)
-def get_salsify_bundle(url):
+def get_salsify_bundle(url, albertsons_deck=False):
     html_text = get_html(url)
-    return _parse_salsify_page(html_text)
+    return _parse_salsify_page(html_text, albertsons_deck_url=url if albertsons_deck else "")
 
 
 def get_salsify_text(url):
@@ -11787,7 +11856,7 @@ def extract_albertsons_images_from_html(html_text, target_rpc=""):
     working = html.unescape(str(html_text or ""))
     soup = BeautifulSoup(working, "html.parser")
     product = _albertsons_product_jsonld(soup, target_rpc=target_rpc)
-    values = []
+    values = [node.get("src", "") for node in soup.select('[data-capture="albertsons-gallery"] img[src]')]
     image_value = product.get("image", [])
     values.extend(image_value if isinstance(image_value, list) else [image_value])
     og = soup.find("meta", attrs={"property": "og:image"})
@@ -13434,6 +13503,31 @@ def align_image_slots_for_comparison(s_images, r_images, max_slots=MAX_IMAGE_SLO
     return trim_trailing_empty_image_slots(s_seq, r_seq)
 
 
+def align_albertsons_image_pairs(s_images, r_images, strong_threshold=80):
+    """Align galleries in their source order with one-to-one visual matches."""
+    left = [img for img in s_images if get_image_slot_url(img)]
+    right = [url for url in r_images if get_image_slot_url(url)]
+    n, m = len(left), len(right)
+    best = [[0] * (m + 1) for _ in range(n + 1)]
+    choices = {}
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            score = compare_images_visually(get_image_slot_url(left[i]), right[j])
+            options = [(best[i + 1][j], 1), (best[i][j + 1], 0)]
+            if score >= strong_threshold:
+                options.append((score + best[i + 1][j + 1], 2))
+            best[i][j], choices[i, j] = max(options)
+    paired_left, paired_right = [], []
+    i = j = 0
+    while i < n or j < m:
+        choice = 1 if j == m else 0 if i == n else choices[i, j]
+        paired_left.append(left[i] if choice else {})
+        paired_right.append(right[j] if choice != 1 else "")
+        i += int(choice != 0)
+        j += int(choice != 1)
+    return paired_left, paired_right
+
+
 def get_image_slot_url(slot_value):
     if isinstance(slot_value, dict):
         return str(slot_value.get("url", "") or "").strip()
@@ -13582,8 +13676,10 @@ def build_normalized_comparison_payload(
     row_source_code = str(row_source_code or "")
     mode = str(mode or "batch").strip().lower()
     max_slots = int(max_slots or MAX_IMAGE_SLOTS_TO_SCORE)
+    if retailer_norm == "albertsons":
+        max_slots = MAX_IMAGE_SLOTS_TO_COMPARE
 
-    s_bundle = get_salsify_bundle(salsify_url)
+    s_bundle = get_salsify_bundle(salsify_url, albertsons_deck=True) if retailer_norm == "albertsons" else get_salsify_bundle(salsify_url)
     r_bundle = get_retailer_bundle(
         retailer_name,
         retail_url,
@@ -13617,6 +13713,16 @@ def build_normalized_comparison_payload(
         max_slots=max_slots,
         brand=brand,
     )
+
+    if retailer_norm == "albertsons":
+        deck_images = s_bundle.get("albertsons_deck_images") or []
+        # Keep the existing gallery if the deck exposes no recognizable ATF labels.
+        if any(normalize_salsify_asset_name(img.get("name", "")).startswith("atf ") for img in deck_images):
+            main = deck_images[:1]
+            if main and not normalize_salsify_asset_name(main[0]["name"]).startswith("online optimized image"):
+                existing_main = [img for img in s_images if normalize_salsify_asset_name(img.get("name", "")).startswith("online optimized image")][:1]
+                deck_images = existing_main + deck_images
+            s_images = deck_images[:max_slots]
 
     r_text = finalize_retailer_copy(retailer_name, r_bundle["text"] or {})
     r_images = r_bundle["images"] or []
@@ -13682,11 +13788,10 @@ def build_normalized_comparison_payload(
             max_slots=max_slots,
         )
 
-    s_images, r_images = align_image_slots_for_comparison(
-        s_images,
-        r_images,
-        max_slots=max_slots,
-    )
+    if retailer_norm == "albertsons":
+        s_images, r_images = align_albertsons_image_pairs(s_images[:max_slots], r_images[:max_slots])
+    else:
+        s_images, r_images = align_image_slots_for_comparison(s_images, r_images, max_slots=max_slots)
 
     return {
         "s_text": s_text,
@@ -14136,7 +14241,7 @@ def process_row(row):
             avg_img_score, image_position_scores = build_image_score_fields(
                 s_images,
                 r_images,
-                max_slots=MAX_IMAGE_SLOTS_TO_SCORE,
+                max_slots=max(len(s_images), len(r_images)) if retailer_norm == "albertsons" else MAX_IMAGE_SLOTS_TO_SCORE,
             )
         else:
             avg_img_score, image_position_scores = 0, {}
@@ -15076,7 +15181,7 @@ if (
                     continue
                 frame_invalid = frame["SKU"].fillna("").astype(str).str.strip().isin(invalid_skus)
                 frame.loc[frame_invalid, "Status"] = capture_status
-                for score_column in score_columns:
+                for score_column in set(score_columns).union(c for c in frame.columns if re.fullmatch(r"Image \d+ %", str(c))):
                     if score_column in frame.columns:
                         frame.loc[frame_invalid, score_column] = pd.NA
 
@@ -15320,13 +15425,16 @@ if (
 
             s_images, r_images = trim_trailing_empty_image_slots(s_images, r_images)
             retailer_image_limit = int(salsify_requirements.get("max_images", MAX_IMAGE_SLOTS_TO_COMPARE) or MAX_IMAGE_SLOTS_TO_COMPARE)
-            max_images = min(max(len(s_images), len(r_images)), MAX_IMAGE_SLOTS_TO_COMPARE, retailer_image_limit)
+            max_images = max(len(s_images), len(r_images))
+            if retailer_norm != "albertsons":
+                max_images = min(max_images, MAX_IMAGE_SLOTS_TO_COMPARE, retailer_image_limit)
+            score_image_limit = max_images if retailer_norm == "albertsons" else min(MAX_IMAGE_SLOTS_TO_SCORE, retailer_image_limit)
             
             # Compute image score before applying row filters.
             avg_img_score, _image_position_scores = build_image_score_fields(
                 s_images,
                 r_images,
-                max_slots=min(MAX_IMAGE_SLOTS_TO_SCORE, retailer_image_limit),
+                max_slots=score_image_limit,
             )
             
             overall_score = int((title_score + desc_score + avg_feature_score + avg_img_score) / 4)
@@ -15437,7 +15545,7 @@ if (
                 )
 
                 img_scores = []
-                max_images_to_score = min(max_images, MAX_IMAGE_SLOTS_TO_SCORE)
+                max_images_to_score = min(max_images, score_image_limit)
                 
                 for i in range(max_images):
                     s_url = s_images[i].get("url") if i < len(s_images) and isinstance(s_images[i], dict) else ""
@@ -15453,14 +15561,6 @@ if (
                         unsafe_allow_html=True,
                     )
                 
-                # Keep the scored comparison intact; show the rest of the retailer gallery separately.
-                if retailer_norm == "albertsons" and len(r_images) > max_images:
-                    st.markdown("**Additional Albertsons gallery images (not scored)**")
-                    for position, url in enumerate(r_images[max_images:], start=max_images + 1):
-                        if url:
-                            st.caption(f"Gallery image {position}")
-                            st.markdown(image_compare_cell_html(url), unsafe_allow_html=True)
-
                 avg_img_score = int(sum(img_scores) / len(img_scores)) if img_scores else 0
                 overall_score = int((title_score + desc_score + avg_feature_score + avg_img_score) / 4)
 
