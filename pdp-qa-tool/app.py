@@ -15453,6 +15453,14 @@ if (
                         unsafe_allow_html=True,
                     )
                 
+                # Keep the scored comparison intact; show the rest of the retailer gallery separately.
+                if retailer_norm == "albertsons" and len(r_images) > max_images:
+                    st.markdown("**Additional Albertsons gallery images (not scored)**")
+                    for position, url in enumerate(r_images[max_images:], start=max_images + 1):
+                        if url:
+                            st.caption(f"Gallery image {position}")
+                            st.markdown(image_compare_cell_html(url), unsafe_allow_html=True)
+
                 avg_img_score = int(sum(img_scores) / len(img_scores)) if img_scores else 0
                 overall_score = int((title_score + desc_score + avg_feature_score + avg_img_score) / 4)
 
